@@ -1,6 +1,7 @@
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -17,6 +18,10 @@ REQUEST_TIMEOUT_SECONDS = 15
 WEATHER_CACHE_TTL_SECONDS = 900
 MAX_429_RETRY_DELAY_SECONDS = 2.0
 MAX_BATCH_SIZE = 50
+MAX_FETCH_WORKERS = 6
+WEATHERAPI_MAX_HOUR_DIFF_SECONDS = 1800
+OPENWEATHER_MAX_DIFF_SECONDS = 5400
+OPENWEATHER_BUCKET_SECONDS = 10800
 KILOMETERS_PER_HOUR_TO_MILES_PER_HOUR = 0.621371192237334
 MILLIMETERS_TO_INCHES = 1 / 25.4
 CENTIMETERS_TO_INCHES = 1 / 2.54
@@ -279,7 +284,7 @@ def _finite_number(value: Any) -> float | None:
 
 
 def _weatherapi_cache_key(checkpoint: dict[str, Any]) -> str:
-    return f"weatherapi:{round(checkpoint['latitude'], 4):.4f}:{round(checkpoint['longitude'], 4):.4f}"
+    return f"weatherapi:{round(checkpoint['latitude'], 2):.2f}:{round(checkpoint['longitude'], 2):.2f}"
 
 
 def _fetch_weatherapi_forecast(
@@ -364,24 +369,49 @@ def _weather_for_checkpoint_weatherapi(
     arrival_utc = checkpoint["estimated_arrival_datetime"].astimezone(timezone.utc)
     forecast_hour = arrival_utc.replace(minute=0, second=0, microsecond=0)
     target_epoch = int(forecast_hour.timestamp())
+    arrival_epoch = int(arrival_utc.timestamp())
 
     matched_hour = None
+    matched_epoch = None
+    nearest_hour = None
+    nearest_epoch = None
+    nearest_diff = None
     for day in days:
         hours = day.get("hour") if isinstance(day, dict) else None
         if not isinstance(hours, list):
             continue
         for hour_item in hours:
-            if isinstance(hour_item, dict) and hour_item.get("time_epoch") == target_epoch:
+            if not isinstance(hour_item, dict):
+                continue
+            raw_epoch = hour_item.get("time_epoch")
+            if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, (int, float)):
+                continue
+            item_epoch = int(raw_epoch)
+            if item_epoch == target_epoch:
                 matched_hour = hour_item
+                matched_epoch = item_epoch
                 break
+            diff = abs(item_epoch - arrival_epoch)
+            if diff <= WEATHERAPI_MAX_HOUR_DIFF_SECONDS and (
+                nearest_diff is None or diff < nearest_diff
+            ):
+                nearest_diff = diff
+                nearest_hour = hour_item
+                nearest_epoch = item_epoch
         if matched_hour is not None:
             break
 
-    if matched_hour is None:
+    if matched_hour is None and nearest_hour is not None:
+        matched_hour = nearest_hour
+        matched_epoch = nearest_epoch
+
+    if matched_hour is None or matched_epoch is None:
         return {
             **_unavailable_checkpoint(checkpoint, "forecast_unavailable"),
             "weather_source": WEATHERAPI_SOURCE,
         }
+
+    matched_timestamp = datetime.fromtimestamp(matched_epoch, tz=timezone.utc).isoformat()
 
     wind_mph = _finite_number(matched_hour.get("wind_mph"))
     rain_inches = _finite_number(matched_hour.get("precip_in"))
@@ -405,7 +435,7 @@ def _weather_for_checkpoint_weatherapi(
         "latitude": checkpoint["latitude"],
         "longitude": checkpoint["longitude"],
         "estimated_arrival": checkpoint["estimated_arrival_datetime"].isoformat(),
-        "forecast_timestamp": forecast_hour.isoformat(),
+        "forecast_timestamp": matched_timestamp,
         "wind_mph": wind_mph,
         "rain_in_per_hour": rain_inches,
         "snow_in_per_hour": snow_inches,
@@ -416,7 +446,7 @@ def _weather_for_checkpoint_weatherapi(
 
 
 def _openweather_cache_key(checkpoint: dict[str, Any]) -> str:
-    return f"openweather:{round(checkpoint['latitude'], 4):.4f}:{round(checkpoint['longitude'], 4):.4f}"
+    return f"openweather:{round(checkpoint['latitude'], 2):.2f}:{round(checkpoint['longitude'], 2):.2f}"
 
 
 def _fetch_openweather_forecast(
@@ -475,13 +505,35 @@ def _weather_for_checkpoint_openweather(
 
     best_entry = None
     best_diff = None
+    earliest_entry = None
+    earliest_dt = None
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("dt"), (int, float)):
+        if not isinstance(entry, dict):
             continue
-        diff = abs(int(entry["dt"]) - target_epoch)
-        if diff <= 5400 and (best_diff is None or diff < best_diff):
+        raw_dt = entry.get("dt")
+        if isinstance(raw_dt, bool) or not isinstance(raw_dt, (int, float)):
+            continue
+        entry_dt = int(raw_dt)
+        if earliest_dt is None or entry_dt < earliest_dt:
+            earliest_dt = entry_dt
+            earliest_entry = entry
+        diff = abs(entry_dt - target_epoch)
+        if diff <= OPENWEATHER_MAX_DIFF_SECONDS and (
+            best_diff is None or diff < best_diff
+        ):
             best_diff = diff
             best_entry = entry
+
+    # OpenWeatherMap 3-hour entries represent the preceding 3-hour window
+    # (e.g. a 15:00Z entry covers 12:00Z-15:00Z). Match the earliest slot when
+    # the arrival hour falls inside that leading window.
+    if (
+        best_entry is None
+        and earliest_entry is not None
+        and earliest_dt is not None
+        and 0 <= earliest_dt - target_epoch <= OPENWEATHER_BUCKET_SECONDS
+    ):
+        best_entry = earliest_entry
 
     if best_entry is None:
         return {
@@ -530,6 +582,39 @@ def _should_fallback_to_open_meteo(error_code: str) -> bool:
     }
 
 
+def _fetch_provider_batch(
+    checkpoints: list[dict[str, Any]],
+    indices: list[int],
+    cache_key_fn,
+    fetch_fn,
+    api_key: str,
+) -> dict[str, tuple[dict[str, Any] | None, WeatherProviderError | None]]:
+    unique_samples: dict[str, dict[str, Any]] = {}
+    for index in indices:
+        checkpoint = checkpoints[index]
+        key = cache_key_fn(checkpoint)
+        if key not in unique_samples:
+            unique_samples[key] = checkpoint
+
+    def _load(item: tuple[str, dict[str, Any]]):
+        key, sample_checkpoint = item
+        try:
+            return key, fetch_fn(sample_checkpoint, api_key), None
+        except WeatherProviderError as error:
+            return key, None, error
+
+    fetched: dict[str, tuple[dict[str, Any] | None, WeatherProviderError | None]] = {}
+    items = list(unique_samples.items())
+    if len(items) == 1:
+        key, payload, error = _load(items[0])
+        fetched[key] = (payload, error)
+    elif items:
+        with ThreadPoolExecutor(max_workers=min(MAX_FETCH_WORKERS, len(items))) as executor:
+            for key, payload, error in executor.map(_load, items):
+                fetched[key] = (payload, error)
+    return fetched
+
+
 def get_checkpoint_weather(
     checkpoints: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -537,40 +622,58 @@ def get_checkpoint_weather(
     remaining_indices = list(range(len(checkpoints)))
 
     weatherapi_key = getattr(settings, "WEATHERAPI_KEY", "").strip()
-    if weatherapi_key:
+    if weatherapi_key and remaining_indices:
+        fetched = _fetch_provider_batch(
+            checkpoints,
+            remaining_indices,
+            _weatherapi_cache_key,
+            _fetch_weatherapi_forecast,
+            weatherapi_key,
+        )
         next_remaining: list[int] = []
         for index in remaining_indices:
             checkpoint = checkpoints[index]
-            try:
-                payload = _fetch_weatherapi_forecast(checkpoint, weatherapi_key)
-                item = _weather_for_checkpoint_weatherapi(checkpoint, payload)
-                if item["weather_status"] == "available":
-                    results[index] = item
-                else:
-                    results[index] = item
-                    next_remaining.append(index)
-            except WeatherProviderError as error:
+            payload, error = fetched[_weatherapi_cache_key(checkpoint)]
+            if error is not None:
                 results[index] = {
                     **_unavailable_checkpoint(checkpoint, error.code),
                     "weather_source": WEATHERAPI_SOURCE,
                 }
-                if _should_fallback_to_open_meteo(error.code) or error.code == "forecast_unavailable":
-                    next_remaining.append(index)
+                next_remaining.append(index)
+                continue
+            item = _weather_for_checkpoint_weatherapi(checkpoint, payload)
+            results[index] = item
+            if item["weather_status"] != "available":
+                next_remaining.append(index)
         remaining_indices = next_remaining
 
     openweather_key = getattr(settings, "OPENWEATHER_API_KEY", "").strip()
     if remaining_indices and openweather_key:
+        fetched = _fetch_provider_batch(
+            checkpoints,
+            remaining_indices,
+            _openweather_cache_key,
+            _fetch_openweather_forecast,
+            openweather_key,
+        )
         next_remaining = []
         for index in remaining_indices:
             checkpoint = checkpoints[index]
-            try:
-                payload = _fetch_openweather_forecast(checkpoint, openweather_key)
-                item = _weather_for_checkpoint_openweather(checkpoint, payload)
-                if item["weather_status"] == "available":
+            payload, error = fetched[_openweather_cache_key(checkpoint)]
+            if error is not None:
+                if results[index] is None:
+                    results[index] = {
+                        **_unavailable_checkpoint(checkpoint, error.code),
+                        "weather_source": OPENWEATHER_SOURCE,
+                    }
+                next_remaining.append(index)
+                continue
+            item = _weather_for_checkpoint_openweather(checkpoint, payload)
+            if item["weather_status"] == "available":
+                results[index] = item
+            else:
+                if results[index] is None:
                     results[index] = item
-                else:
-                    next_remaining.append(index)
-            except WeatherProviderError:
                 next_remaining.append(index)
         remaining_indices = next_remaining
 

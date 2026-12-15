@@ -541,3 +541,193 @@ class WeatherApiPrimaryAndFallbackTests(APITestCase):
         self.assertEqual(items[1]["weather_status"], "unavailable")
         self.assertEqual(items[1]["weather_error"], "forecast_unavailable")
         self.assertEqual(mock_urlopen.call_count, 3)
+
+
+class GlobalWeatherMatchingAndFallbackTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+
+    def _weatherapi_payload(self, epochs, wind_mph=12.0, precip_in=0.1, snow_cm=0.0):
+        return {
+            "forecast": {
+                "forecastday": [
+                    {
+                        "hour": [
+                            {
+                                "time_epoch": ep,
+                                "wind_mph": wind_mph,
+                                "precip_in": precip_in,
+                                "snow_cm": snow_cm,
+                            }
+                            for ep in epochs
+                        ]
+                    }
+                ]
+            }
+        }
+
+    def _openweather_payload(self, entries):
+        return {"list": entries}
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_half_hour_timezone_matches_nearest_hour(self, mock_urlopen):
+        # 2026-12-15T12:30:00Z (Asia/Kolkata local hour :30 UTC)
+        epoch_1130 = 1797334200
+        epoch_1230 = 1797337800
+        mock_urlopen.return_value = mock_response(
+            self._weatherapi_payload([epoch_1130, epoch_1230], wind_mph=9.5, precip_in=0.0, snow_cm=0.0)
+        )
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-india",
+                    "sequence_number": 1,
+                    "latitude": 30.8165,
+                    "longitude": 75.1717,
+                    "estimated_arrival_datetime": "2026-12-15T12:41:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="wa-key", OPENWEATHER_API_KEY=""):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "available")
+        self.assertEqual(item["weather_source"], "weatherapi")
+        self.assertEqual(item["forecast_timestamp"], "2026-12-15T12:30:00+00:00")
+        self.assertEqual(item["wind_mph"], 9.5)
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_45min_timezone_matches_nearest_hour(self, mock_urlopen):
+        # 2026-12-15T12:15:00Z (Asia/Kathmandu +05:45 local hour)
+        epoch_1215 = 1797336900
+        mock_urlopen.return_value = mock_response(
+            self._weatherapi_payload([epoch_1215], wind_mph=6.2, precip_in=0.0, snow_cm=0.0)
+        )
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-nepal",
+                    "sequence_number": 1,
+                    "latitude": 27.7172,
+                    "longitude": 85.324,
+                    "estimated_arrival_datetime": "2026-12-15T12:00:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="wa-key", OPENWEATHER_API_KEY=""):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "available")
+        self.assertEqual(item["weather_source"], "weatherapi")
+        self.assertEqual(item["forecast_timestamp"], "2026-12-15T12:15:00+00:00")
+        self.assertEqual(item["wind_mph"], 6.2)
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_403_falls_back_to_openweather_with_leading_window(self, mock_urlopen):
+        # 2026-12-15T15:00:00Z = 1797346800 (covers leading 12:00Z-15:00Z window)
+        ow_1500 = 1797346800
+        mock_urlopen.side_effect = [
+            HTTPError(
+                "https://api.weatherapi.com/v1/forecast.json",
+                403,
+                "Forbidden",
+                {},
+                io.BytesIO(b""),
+            ),
+            mock_response(
+                self._openweather_payload(
+                    [
+                        {
+                            "dt": ow_1500,
+                            "wind": {"speed": 11.4},
+                            "rain": {"3h": 7.62},
+                            "snow": {"3h": 0.0},
+                        }
+                    ]
+                )
+            ),
+        ]
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-now",
+                    "sequence_number": 1,
+                    "latitude": 30.8165,
+                    "longitude": 75.1717,
+                    "estimated_arrival_datetime": "2026-12-15T12:05:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="wa-key", OPENWEATHER_API_KEY="ow-key"):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "available")
+        self.assertEqual(item["weather_source"], "openweathermap")
+        self.assertEqual(item["forecast_timestamp"], "2026-12-15T15:00:00+00:00")
+        self.assertEqual(item["wind_mph"], 11.4)
+        self.assertEqual(item["rain_in_per_hour"], 0.1)
+
+    @patch("weather.services.urlopen")
+    def test_openweather_rejects_arrival_before_leading_window(self, mock_urlopen):
+        # 2026-12-15T15:00:00Z = 1797346800; arrival at 11:00Z is 4h earlier (>3h)
+        ow_1500 = 1797346800
+        mock_urlopen.side_effect = [
+            mock_response(self._openweather_payload([{"dt": ow_1500, "wind": {"speed": 8.0}}])),
+            mock_response(hourly_location(["2026-12-15T20:00"])),
+        ]
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-old",
+                    "sequence_number": 1,
+                    "latitude": 30.8165,
+                    "longitude": 75.1717,
+                    "estimated_arrival_datetime": "2026-12-15T11:00:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="", OPENWEATHER_API_KEY="ow-key"):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "forecast_unavailable")
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_deduplicates_nearby_coordinates_in_single_batch(self, mock_urlopen):
+        epoch_1000 = 1767261600
+        mock_urlopen.return_value = mock_response(
+            self._weatherapi_payload([epoch_1000], wind_mph=14.0, precip_in=0.0, snow_cm=0.0)
+        )
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.8811,
+                    "longitude": -87.6311,
+                    "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+                },
+                {
+                    "checkpoint_id": "cp-2",
+                    "sequence_number": 2,
+                    "latitude": 41.8822,
+                    "longitude": -87.6322,
+                    "estimated_arrival_datetime": "2026-01-01T10:15:00Z",
+                },
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="wa-key", OPENWEATHER_API_KEY=""):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        items = response.data["data"]["checkpoints"]
+        self.assertEqual([item["weather_status"] for item in items], ["available", "available"])
