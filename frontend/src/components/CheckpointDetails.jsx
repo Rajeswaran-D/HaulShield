@@ -1,3 +1,5 @@
+import { formatRouteLabel, formatWeatherSource } from "../format.js";
+
 const CONDITION_LABELS = [
   ["Wind", "wind_mph", "wind_risk", "mph"],
   ["Rain", "rain_in_per_hour", "rain_risk", "in/hr"],
@@ -41,7 +43,7 @@ export default function CheckpointDetails({ checkpoint, routeId }) {
     <section className="panel checkpoint-panel" aria-live="polite">
       <div className="panel-heading">
         <div>
-          <p className="eyebrow">Route {routeId}</p>
+          <p className="eyebrow">{formatRouteLabel(routeId)}</p>
           <h2>Checkpoint {checkpoint.sequence_number}</h2>
         </div>
         <span className={riskClass(checkpoint.risk_level)}>{checkpoint.risk_level}</span>
@@ -83,6 +85,7 @@ export default function CheckpointDetails({ checkpoint, routeId }) {
       <p className="coordinate-copy">
         {Number(checkpoint.latitude).toFixed(4)}°,
         {" "}{Number(checkpoint.longitude).toFixed(4)}°
+        {checkpoint.weather_source ? ` · Source: ${formatWeatherSource(checkpoint.weather_source)}` : ""}
       </p>
     </section>
   );

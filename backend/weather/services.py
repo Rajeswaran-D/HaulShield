@@ -573,15 +573,6 @@ def _weather_for_checkpoint_openweather(
     }
 
 
-def _should_fallback_to_open_meteo(error_code: str) -> bool:
-    return error_code in {
-        "provider_rate_limited",
-        "provider_http_error",
-        "provider_timeout",
-        "provider_unavailable",
-    }
-
-
 def _fetch_provider_batch(
     checkpoints: list[dict[str, Any]],
     indices: list[int],

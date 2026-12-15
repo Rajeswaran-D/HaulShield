@@ -12,6 +12,7 @@ import ForecastSlider from "./components/ForecastSlider.jsx";
 import RecommendationSummary from "./components/RecommendationSummary.jsx";
 import RouteComparison from "./components/RouteComparison.jsx";
 import TripForm from "./components/TripForm.jsx";
+import { formatRouteLabel } from "./format.js";
 
 const RoutingMap = lazy(() => import("./components/RoutingMap.jsx"));
 
@@ -232,16 +233,16 @@ function App() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Haulweather home">
+        <a className="brand" href="/" aria-label="HaulShield home">
           <span className="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 32 32" fill="none">
               <path d="M5 22.5h14.2l3.2-6.1H27l2 6.1v2.2h-2.7a3 3 0 0 1-5.8 0h-8a3 3 0 0 1-5.8 0H4v-3.1Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
               <path d="M7.5 13.2h9.8M10.2 9.4h9.2M21.5 7.5l-2.2 5.1h4.2l-3.3 5.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </span>
-          <span className="brand-copy"><strong>Haulweather</strong><small>Route intelligence</small></span>
+          <span className="brand-copy"><strong>HaulShield</strong><small>Route intelligence</small></span>
         </a>
-        <div className="topbar-meta"><span className="live-dot" /> WEATHER-AWARE ROUTING <span className="topbar-divider">·</span> UNITED STATES</div>
+        <div className="topbar-meta"><span className="live-dot" /> WEATHER-AWARE ROUTING <span className="topbar-divider">·</span> GLOBAL</div>
       </header>
 
       <main className="dashboard">
@@ -364,7 +365,7 @@ function App() {
                       Heat layer uses actual forecast precipitation at checkpoints for the selected hour. Base map © OpenStreetMap contributors.
                     </p>
                     <div className="checkpoint-picker" aria-label="Select a route checkpoint">
-                      <p className="eyebrow">Route {selectedRouteId} checkpoints</p>
+                      <p className="eyebrow">{formatRouteLabel(selectedRouteId)} checkpoints</p>
                       <div className="checkpoint-picker-list">
                         {activeRoute?.risk.checkpoints.map((checkpoint) => (
                           <button
@@ -390,7 +391,7 @@ function App() {
         </section>
       </main>
       <footer className="app-footer">
-        <span>Haulweather <b>·</b> Weather-aware truck routing</span>
+        <span>HaulShield <b>·</b> Weather-aware truck routing</span>
         <span>Forecasts inform planning; always follow posted road guidance and current conditions.</span>
       </footer>
     </div>

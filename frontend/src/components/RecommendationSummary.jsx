@@ -1,3 +1,5 @@
+import { formatRouteLabel } from "../format.js";
+
 function formatDuration(minutes) {
   const totalMinutes = Math.round(minutes);
   const hours = Math.floor(totalMinutes / 60);
@@ -17,7 +19,7 @@ export default function RecommendationSummary({ recommendation, route }) {
 
   const isRecommended = Boolean(recommendation.recommended_route_id);
   const title = isRecommended
-    ? `Route ${recommendation.recommended_route_id}`
+    ? formatRouteLabel(recommendation.recommended_route_id)
     : "No definitive safe route";
 
   return (

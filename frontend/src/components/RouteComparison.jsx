@@ -1,3 +1,5 @@
+import { formatRouteLabel } from "../format.js";
+
 const ROUTE_COLORS = ["#d78b28", "#3f75b8", "#168477"];
 
 function displayDuration(seconds) {
@@ -58,7 +60,7 @@ export default function RouteComparison({
                   <span className="route-color-swatch" aria-hidden="true" />
                   <div>
                     <span className="route-kicker">Alternative {index + 1}</span>
-                    <h3>Route {route.route_id}</h3>
+                    <h3>{formatRouteLabel(route.route_id)}</h3>
                   </div>
                 </div>
                 <span className={`route-status ${recommended ? "route-status--recommended" : route.rank === null ? "route-status--ineligible" : ""}`}>
@@ -68,7 +70,7 @@ export default function RouteComparison({
               <p className="route-summary-text">
                 {route.route_summary?.duration
                   ? `Provider summary · ${displayDuration(route.route_summary.duration)}`
-                  : "OpenRouteService alternative"}
+                  : "TomTom route alternative"}
               </p>
               <div className="route-stats">
                 <div><strong>{Number(route.distance_miles).toFixed(1)} mi ({(Number(route.distance_miles) * 1.609344).toFixed(1)} km)</strong><span>distance</span></div>

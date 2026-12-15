@@ -5,6 +5,15 @@ weather, load-aware risk calculations, and a deterministic route recommendation.
 The React frontend and Django REST API run independently and exchange data
 through JSON endpoints.
 
+## Live deployment
+
+- **Frontend (Vercel):** https://haul-shield.vercel.app
+- **Backend API (Render):** https://haulshield-h9mv.onrender.com/api/health/
+- **Repository:** https://github.com/Rajeswaran-D/HaulShield
+
+> **Note:** Render's free tier may take ~30–50 seconds to wake up on the first
+> request after inactivity.
+
 ## Architecture and technology
 
 - **Frontend:** React, Vite, Tailwind CSS, and MapLibre GL JS.
@@ -12,7 +21,11 @@ through JSON endpoints.
   development.
 - **Routing/geocoding:** TomTom Search API and Orbis Routing API, called only
   by the backend.
-- **Weather:** Open-Meteo Forecast API, called only by the backend.
+- **Weather (3-provider global fallback chain):** WeatherAPI (primary, 1-hour
+  resolution with nearest-hour matching for `:30` / `:45` UTC-offset timezones)
+  → OpenWeatherMap `/data/2.5/forecast` (secondary, 3-hour buckets covering
+  days 1–5) → Open-Meteo Forecast API (tertiary batched fallback), called only
+  by the backend with coordinate-level caching and concurrent deduplication.
 - **Backend modules:** `routing` handles geocoding/routes/checkpoints, `weather`
   retrieves checkpoint forecasts, and `risk` calculates route risk and
   recommendations.
@@ -24,7 +37,9 @@ through JSON endpoints.
 
 - Node.js and npm
 - Python 3.10+
-- A TomTom API key for live geocoding and route alternatives
+- A TomTom API key (`TOMTOM_API_KEY`) for live geocoding and route alternatives
+- Optional `WEATHERAPI_KEY` and `OPENWEATHER_API_KEY` for higher-reliability
+  global weather coverage ahead of Open-Meteo fallback
 
 ## Quick start (Windows)
 
@@ -390,10 +405,12 @@ first excludes routes with No Travel miles or incomplete weather coverage, then
 compares eligible routes by fewest Severe miles, fewest High miles, lowest
 average risk score, and shortest duration, in that exact order.
 
-## Deployment preparation
+## Deployment
 
-Deployment configuration is prepared but **the application has not been
-deployed or verified at a hosted URL**.
+The application is deployed across Vercel (frontend) and Render (backend):
+
+- **Frontend:** https://haul-shield.vercel.app
+- **Backend health check:** https://haulshield-h9mv.onrender.com/api/health/
 
 ### Django API on Render
 
@@ -404,10 +421,11 @@ health check. Keep Windows development installs on `backend/requirements.txt`.
 In Render:
 
 1. Create a Blueprint from this repository and review the service settings.
-2. Set `TOMTOM_API_KEY` as a secret environment variable.
+2. Set `TOMTOM_API_KEY`, `WEATHERAPI_KEY`, and `OPENWEATHER_API_KEY` as secret
+   environment variables.
 3. Set `CORS_ALLOWED_ORIGINS` to the exact Vercel production origin, such as
-   `https://your-project.vercel.app` (include any separately used preview
-   origins only if needed).
+   `https://haul-shield.vercel.app` (Vercel preview deployments for this
+   project are permitted by `CORS_ALLOWED_ORIGIN_REGEXES` in `settings.py`).
 4. Confirm Render's `RENDER_EXTERNAL_HOSTNAME` is present; Django adds that
    exact hostname to `ALLOWED_HOSTS`.
 5. After deploy, verify `https://your-api.onrender.com/api/health/`.
@@ -455,19 +473,21 @@ python -m compileall -q config routing weather risk
   `TOMTOM_API_KEY` configured in the backend environment.
 - TomTom may return fewer than three routes when fewer alternatives are
   available; the backend returns only routes actually supplied by the provider.
-- Open-Meteo forecasts are hourly and limited to the provider's available
-  forecast window. Unavailable hours remain unavailable; the application does
-  not substitute weather data.
+- WeatherAPI's free tier covers up to 3 local days (`days=3`), and
+  OpenWeatherMap's free `/data/2.5/forecast` covers 5 days (120 hours) in
+  3-hour slots. Open-Meteo covers up to 16 days but may rate-limit (HTTP 429)
+  shared cloud egress IPs. Unavailable hours remain unavailable; the application
+  never substitutes weather data or treats missing weather as Low risk.
 - Checkpoint ETA is distance-proportional to the route's total duration, not a
-  traffic-aware estimate. Route weather and risk requests are limited to 100
-  checkpoints per route.
+  traffic-aware estimate. Load weight is applied to wind risk overrides rather
+  than sent to TomTom for truck weight-restricted routing. Route weather and
+  risk requests are limited to 100 checkpoints per route.
 - OpenStreetMap raster tiles are fetched from the public tile service and
   require attribution; production usage should follow its tile usage policy.
 - `manage.py check --deploy` reports that HSTS preload is not enabled. It is
   intentionally left off for the provider-assigned Render hostname; consider
   preload only after choosing a stable custom domain and verifying all its
   subdomains are HTTPS-only.
-- No hosted deployment URL is available yet.
 
 ## Loom walkthrough outline (5–10 minutes)
 
