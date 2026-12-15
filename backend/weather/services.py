@@ -13,6 +13,7 @@ OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 REQUEST_TIMEOUT_SECONDS = 15
 WEATHER_CACHE_TTL_SECONDS = 900
 MAX_429_RETRY_DELAY_SECONDS = 2.0
+MAX_BATCH_SIZE = 50
 KILOMETERS_PER_HOUR_TO_MILES_PER_HOUR = 0.621371192237334
 MILLIMETERS_TO_INCHES = 1 / 25.4
 CENTIMETERS_TO_INCHES = 1 / 2.54
@@ -157,10 +158,12 @@ def _fetch_forecasts(checkpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
             uncached.append((index, key, checkpoint))
 
     if uncached:
-        fetched = _request_forecasts([item[2] for item in uncached])
-        for (index, key, _), forecast in zip(uncached, fetched):
-            cache.set(key, forecast, WEATHER_CACHE_TTL_SECONDS)
-            results[index] = forecast
+        for start in range(0, len(uncached), MAX_BATCH_SIZE):
+            batch = uncached[start : start + MAX_BATCH_SIZE]
+            fetched = _request_forecasts([item[2] for item in batch])
+            for (index, key, _), forecast in zip(batch, fetched):
+                cache.set(key, forecast, WEATHER_CACHE_TTL_SECONDS)
+                results[index] = forecast
 
     return [item for item in results if item is not None]
 
