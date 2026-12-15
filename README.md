@@ -1,4 +1,4 @@
-# Weather-Aware Truck Routing
+# HaulShield — Weather-Aware Truck Routing
 
 Plan truck trips using real driving-route alternatives, hourly checkpoint
 weather, load-aware risk calculations, and a deterministic route recommendation.
