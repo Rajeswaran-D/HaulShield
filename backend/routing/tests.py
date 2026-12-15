@@ -659,3 +659,33 @@ class CheckpointApiTests(APITestCase):
         response = self.post_checkpoints(inconsistent_distance)
         self.assertEqual(response.status_code, 400)
         self.assertIn("distance_meters", response.json()["error"]["details"])
+
+
+class CorsPreflightTests(APITestCase):
+    @override_settings(CORS_ALLOWED_ORIGINS=["https://haul-shield.vercel.app"])
+    def test_options_preflight_allows_production_vercel_origin(self):
+        response = self.client.options(
+            "/api/routes/recommend/",
+            HTTP_ORIGIN="https://haul-shield.vercel.app",
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response["Access-Control-Allow-Origin"],
+            "https://haul-shield.vercel.app",
+        )
+
+    def test_options_preflight_allows_vercel_preview_origin(self):
+        preview_origin = "https://haul-shield-nn1pxgu8n-rajeswaran-ds-projects.vercel.app"
+        response = self.client.options(
+            "/api/routes/recommend/",
+            HTTP_ORIGIN=preview_origin,
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response["Access-Control-Allow-Origin"],
+            preview_origin,
+        )
