@@ -10,6 +10,10 @@ def health_check(request):
 
 urlpatterns = [
     path("api/health/", health_check, name="health-check"),
+    path(
+        "api/routes/recommend/",
+        include("risk.recommendation_urls"),
+    ),
     path("api/routes/", include("routing.urls")),
     path("api/routing/", include("routing.urls")),
     path("api/weather/", include("weather.urls")),
