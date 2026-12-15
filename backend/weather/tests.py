@@ -390,3 +390,150 @@ class CheckpointWeatherApiTests(APITestCase):
         self.assertEqual(first.data["data"]["checkpoints"][0]["weather_error"], "provider_rate_limited")
         self.assertEqual(mock_urlopen.call_count, 2)
         mock_sleep.assert_called_once_with(1.0)
+
+
+class WeatherApiPrimaryAndFallbackTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+
+    def _weatherapi_payload(self, epoch_seconds, wind_mph=18.5, precip_in=0.25, snow_cm=2.54):
+        return {
+            "forecast": {
+                "forecastday": [
+                    {
+                        "hour": [
+                            {
+                                "time_epoch": epoch_seconds,
+                                "wind_mph": wind_mph,
+                                "precip_in": precip_in,
+                                "snow_cm": snow_cm,
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_primary_success_and_unit_conversions(self, mock_urlopen):
+        mock_urlopen.return_value = mock_response(
+            self._weatherapi_payload(1767261600, wind_mph=22.3, precip_in=0.15, snow_cm=2.54)
+        )
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.883229,
+                    "longitude": -87.632398,
+                    "estimated_arrival_datetime": "2026-01-01T10:30:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="test-weatherapi-key"):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "available")
+        self.assertEqual(item["weather_source"], "weatherapi")
+        self.assertEqual(item["forecast_timestamp"], "2026-01-01T10:00:00+00:00")
+        self.assertEqual(item["wind_mph"], 22.3)
+        self.assertEqual(item["rain_in_per_hour"], 0.15)
+        self.assertEqual(item["snow_in_per_hour"], 1.0)
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_429_triggers_open_meteo_fallback(self, mock_urlopen):
+        mock_urlopen.side_effect = [
+            HTTPError(
+                "https://api.weatherapi.com/v1/forecast.json",
+                429,
+                "Too Many Requests",
+                {},
+                io.BytesIO(b""),
+            ),
+            mock_response(
+                hourly_location(["2026-01-01T10:00"], wind=(30,), rain=(2.54,), snowfall=(0,))
+            ),
+        ]
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.883229,
+                    "longitude": -87.632398,
+                    "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="test-weatherapi-key"):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "available")
+        self.assertEqual(item["weather_source"], "open-meteo")
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_timeout_triggers_open_meteo_fallback_and_handles_both_failing(
+        self, mock_urlopen
+    ):
+        mock_urlopen.side_effect = [
+            TimeoutError("timed out"),
+            TimeoutError("open-meteo timed out"),
+        ]
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.883229,
+                    "longitude": -87.632398,
+                    "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+                }
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="test-weatherapi-key"):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        item = response.data["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "provider_timeout")
+
+    @patch("weather.services.urlopen")
+    def test_weatherapi_missing_hour_does_not_fallback_and_supports_partial_coverage(
+        self, mock_urlopen
+    ):
+        mock_urlopen.side_effect = [
+            mock_response(self._weatherapi_payload(1767261600)),
+            mock_response(self._weatherapi_payload(1767261600)),
+        ]
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.883229,
+                    "longitude": -87.632398,
+                    "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+                },
+                {
+                    "checkpoint_id": "cp-2",
+                    "sequence_number": 2,
+                    "latitude": 40.0,
+                    "longitude": -86.0,
+                    "estimated_arrival_datetime": "2026-01-01T15:00:00Z",
+                },
+            ]
+        }
+        with self.settings(WEATHERAPI_KEY="test-weatherapi-key"):
+            response = self.client.post("/api/weather/checkpoints/", payload, format="json")
+
+        self.assertEqual(response.status_code, 200)
+        items = response.data["data"]["checkpoints"]
+        self.assertEqual(items[0]["weather_status"], "available")
+        self.assertEqual(items[1]["weather_status"], "unavailable")
+        self.assertEqual(items[1]["weather_error"], "forecast_unavailable")
+        self.assertEqual(mock_urlopen.call_count, 2)
