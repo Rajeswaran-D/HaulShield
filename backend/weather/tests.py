@@ -731,3 +731,37 @@ class GlobalWeatherMatchingAndFallbackTests(APITestCase):
         self.assertEqual(mock_urlopen.call_count, 1)
         items = response.data["data"]["checkpoints"]
         self.assertEqual([item["weather_status"] for item in items], ["available", "available"])
+
+    @patch("weather.services.urlopen")
+    def test_over_100_checkpoints_are_accepted_and_chunked_for_open_meteo(self, mock_urlopen):
+        def fake_open_meteo(request, timeout):
+            params = parse_qs(urlsplit(request.full_url).query)
+            count = len(params["latitude"][0].split(","))
+            return mock_response(
+                [hourly_location(["2026-01-01T10:00"], wind=(15,), rain=(0,), snowfall=(0,)) for _ in range(count)]
+            )
+
+        mock_urlopen.side_effect = fake_open_meteo
+        checkpoints = [
+            {
+                "checkpoint_id": f"cp-{index}",
+                "sequence_number": index + 1,
+                "latitude": 35.0 + index * 0.05,
+                "longitude": -100.0 + index * 0.05,
+                "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+            }
+            for index in range(120)
+        ]
+        with self.settings(WEATHERAPI_KEY="", OPENWEATHER_API_KEY=""):
+            response = self.client.post(
+                "/api/weather/checkpoints/",
+                {"checkpoints": checkpoints},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["data"]["checkpoints"]), 120)
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertTrue(
+            all(item["weather_status"] == "available" for item in response.data["data"]["checkpoints"])
+        )

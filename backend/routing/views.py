@@ -61,6 +61,7 @@ def alternative_routes(request):
         routes = get_alternative_routes(
             serializer.validated_data["origin"],
             serializer.validated_data["destination"],
+            serializer.validated_data.get("load_weight_lb"),
         )
     except RoutingProviderError as error:
         return _provider_error(error)

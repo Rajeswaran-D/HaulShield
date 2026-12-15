@@ -479,9 +479,12 @@ python -m compileall -q config routing weather risk
   shared cloud egress IPs. Unavailable hours remain unavailable; the application
   never substitutes weather data or treats missing weather as Low risk.
 - Checkpoint ETA is distance-proportional to the route's total duration, not a
-  traffic-aware estimate. Load weight is applied to wind risk overrides rather
-  than sent to TomTom for truck weight-restricted routing. Route weather and
-  risk requests are limited to 100 checkpoints per route.
+  traffic-aware estimate. Load weight is forwarded to TomTom Orbis v3 as
+  `vehicleWeightInKilograms` (for weight-restricted road routing) and also
+  drives the wind load-override rules. Other physical truck dimensions (height,
+  width, length, hazmat) are not yet modeled. Route weather and risk requests
+  are limited to 300 checkpoints per route (up to ~3,000 miles at 10-mile
+  spacing).
 - OpenStreetMap raster tiles are fetched from the public tile service and
   require attribution; production usage should follow its tile usage policy.
 - `manage.py check --deploy` reports that HSTS preload is not enabled. It is

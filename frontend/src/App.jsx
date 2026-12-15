@@ -90,6 +90,7 @@ function App() {
         { latitude: origin.latitude, longitude: origin.longitude },
         { latitude: destination.latitude, longitude: destination.longitude },
         controller.signal,
+        trip.loadWeightLb,
       );
       if (!alternatives.routes.length) {
         throw new Error("No route alternatives were returned for this trip.");
@@ -102,9 +103,9 @@ function App() {
           trip.intervalMiles,
           controller.signal,
         );
-        if (checkpointData.checkpoints.length > 100) {
+        if (checkpointData.checkpoints.length > 300) {
           throw new Error(
-            `Route ${route.route_id} has more than 100 checkpoints. The current backend risk and weather endpoints accept up to 100 per route.`,
+            `Route ${route.route_id} has more than 300 checkpoints. The current backend risk and weather endpoints accept up to 300 per route.`,
           );
         }
         const weatherData = await getCheckpointWeather(

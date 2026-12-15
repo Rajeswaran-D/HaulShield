@@ -38,7 +38,7 @@ class CheckpointWeatherRequestSerializer(serializers.Serializer):
     checkpoints = serializers.ListField(
         child=CheckpointWeatherInputSerializer(),
         allow_empty=False,
-        max_length=100,
+        max_length=300,
     )
 
     def validate_checkpoints(self, checkpoints):

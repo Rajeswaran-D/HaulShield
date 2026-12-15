@@ -63,7 +63,7 @@ class RiskWeatherInputSerializer(serializers.Serializer):
     checkpoints = serializers.ListField(
         child=RiskWeatherCheckpointInputSerializer(),
         allow_empty=False,
-        max_length=100,
+        max_length=300,
     )
 
 
@@ -72,7 +72,7 @@ class RiskCalculationRequestSerializer(serializers.Serializer):
     checkpoints = serializers.ListField(
         child=RiskCheckpointInputSerializer(),
         allow_empty=False,
-        max_length=100,
+        max_length=300,
     )
     weather = RiskWeatherInputSerializer()
     load_weight_lb = serializers.FloatField(min_value=0)

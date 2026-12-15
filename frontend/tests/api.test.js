@@ -103,3 +103,17 @@ test("preserves abort errors and reports unavailable backend connectivity", asyn
   await assert.rejects(geocodeLocation("Denver"), /Could not reach the routing service/);
 });
 
+
+test("forwards positive load_weight_lb to alternatives endpoint when provided", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return { ok: true, status: 200, json: async () => ({ data: { routes: [] } }) };
+  };
+
+  await getAlternativeRoutes({ latitude: 41.8, longitude: -87.6 }, { latitude: 39.7, longitude: -86.1 }, undefined, 42000);
+  await getAlternativeRoutes({ latitude: 41.8, longitude: -87.6 }, { latitude: 39.7, longitude: -86.1 }, undefined, 0);
+
+  assert.equal(calls[0].body.load_weight_lb, 42000);
+  assert.equal("load_weight_lb" in calls[1].body, false);
+});

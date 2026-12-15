@@ -689,3 +689,97 @@ class CorsPreflightTests(APITestCase):
             response["Access-Control-Allow-Origin"],
             preview_origin,
         )
+
+
+@override_settings(TOMTOM_API_KEY="test-tomtom-key")
+class TruckWeightAndProviderErrorTests(APITestCase):
+    def _route_payload(self):
+        return {
+            "routes": [
+                route_feature("weighted-route", 10000, 600),
+            ]
+        }
+
+    def _request_body(self, **extra):
+        body = {
+            "origin": {"latitude": 41.883229, "longitude": -87.632398},
+            "destination": {"latitude": 39.768403, "longitude": -86.158068},
+        }
+        body.update(extra)
+        return body
+
+    @patch("routing.services.urlopen")
+    def test_load_weight_lb_is_sent_to_tomtom_as_kilograms(self, mock_urlopen):
+        mock_urlopen.return_value = provider_response(self._route_payload())
+        response = self.client.post(
+            "/api/routes/alternatives/",
+            self._request_body(load_weight_lb=42000),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        sent_request = mock_urlopen.call_args.args[0]
+        sent_body = json.loads(sent_request.data.decode("utf-8"))
+        self.assertEqual(sent_body["vehicleWeightInKilograms"], 19051)
+
+    @patch("routing.services.urlopen")
+    def test_omitting_load_weight_omits_vehicle_weight_parameter(self, mock_urlopen):
+        mock_urlopen.return_value = provider_response(self._route_payload())
+        response = self.client.post(
+            "/api/routes/alternatives/",
+            self._request_body(),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        sent_request = mock_urlopen.call_args.args[0]
+        sent_body = json.loads(sent_request.data.decode("utf-8"))
+        self.assertNotIn("vehicleWeightInKilograms", sent_body)
+
+    def test_negative_load_weight_is_rejected(self):
+        response = self.client.post(
+            "/api/routes/alternatives/",
+            self._request_body(load_weight_lb=-500),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+
+    @patch("routing.services.urlopen")
+    def test_tomtom_no_route_found_400_returns_clean_404(self, mock_urlopen):
+        error_body = json.dumps(
+            {
+                "detailedError": {
+                    "code": "NO_ROUTE_FOUND",
+                    "message": "No valid route found",
+                }
+            }
+        ).encode("utf-8")
+        mock_urlopen.side_effect = HTTPError(
+            ROUTING_URL,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(error_body),
+        )
+        response = self.client.post(
+            "/api/routes/alternatives/",
+            self._request_body(),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "no_routes_found")
+
+    @patch("routing.services.urlopen")
+    def test_tomtom_generic_400_returns_400_instead_of_502(self, mock_urlopen):
+        mock_urlopen.side_effect = HTTPError(
+            ROUTING_URL,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"detailedError":{"code":"INVALID_PARAMETER"}}'),
+        )
+        response = self.client.post(
+            "/api/routes/alternatives/",
+            self._request_body(),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "provider_invalid_request")

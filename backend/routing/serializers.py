@@ -2,6 +2,8 @@ from datetime import datetime
 
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+import math
+
 from rest_framework import serializers
 
 
@@ -38,6 +40,16 @@ class CoordinateSerializer(serializers.Serializer):
 class AlternativeRoutesRequestSerializer(serializers.Serializer):
     origin = CoordinateSerializer()
     destination = CoordinateSerializer()
+    load_weight_lb = serializers.FloatField(
+        min_value=0,
+        required=False,
+        allow_null=True,
+    )
+
+    def validate_load_weight_lb(self, value):
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise serializers.ValidationError("Load weight must be non-negative.")
+        return value
 
 
 class GeocodeResponseSerializer(serializers.Serializer):

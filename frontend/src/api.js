@@ -54,8 +54,12 @@ export function geocodeLocation(location, signal) {
   return postJson("/routes/geocode/", { location }, signal);
 }
 
-export function getAlternativeRoutes(origin, destination, signal) {
-  return postJson("/routes/alternatives/", { origin, destination }, signal);
+export function getAlternativeRoutes(origin, destination, signal, loadWeightLb) {
+  const body = { origin, destination };
+  if (Number.isFinite(loadWeightLb) && loadWeightLb > 0) {
+    body.load_weight_lb = loadWeightLb;
+  }
+  return postJson("/routes/alternatives/", body, signal);
 }
 
 export function getRouteCheckpoints(route, departureDatetime, intervalMiles, signal) {

@@ -13,6 +13,8 @@ from routing.units import METERS_PER_MILE
 GEOCODING_URL = "https://api.tomtom.com/search/2/geocode"
 ROUTING_URL = "https://api.tomtom.com/maps/orbis/routing/routes/calculate"
 REQUEST_TIMEOUT_SECONDS = 10
+MAX_ERROR_BODY_BYTES = 4096
+POUNDS_TO_KILOGRAMS = 0.45359237
 
 
 class RoutingProviderError(Exception):
@@ -95,6 +97,28 @@ def _request_json(
                 "provider_authentication_failed",
                 "The routing provider rejected its configured credentials.",
                 502,
+            ) from exc
+        if exc.code in (400, 404):
+            error_code = ""
+            try:
+                raw_body = exc.read(MAX_ERROR_BODY_BYTES).decode("utf-8", errors="ignore")
+                error_payload = json.loads(raw_body)
+                if isinstance(error_payload, dict):
+                    detailed = error_payload.get("detailedError")
+                    if isinstance(detailed, dict):
+                        error_code = str(detailed.get("code") or "")
+            except Exception:
+                error_code = ""
+            if exc.code == 404 or error_code == "NO_ROUTE_FOUND":
+                raise RoutingProviderError(
+                    "no_routes_found",
+                    "No drivable route was found between these locations.",
+                    404,
+                ) from exc
+            raise RoutingProviderError(
+                "provider_invalid_request",
+                "The routing provider could not calculate a route for these locations.",
+                400,
             ) from exc
         raise RoutingProviderError(
             "provider_request_failed",
@@ -192,7 +216,9 @@ def geocode_location(location: str) -> dict[str, Any]:
 
 
 def get_alternative_routes(
-    origin: dict[str, float], destination: dict[str, float]
+    origin: dict[str, float],
+    destination: dict[str, float],
+    load_weight_lb: float | None = None,
 ) -> list[dict[str, Any]]:
     api_key = _tomtom_api_key()
     body = {
@@ -211,6 +237,8 @@ def get_alternative_routes(
         },
         "maxPathAlternativeRoutes": 2,
     }
+    if load_weight_lb is not None and load_weight_lb > 0:
+        body["vehicleWeightInKilograms"] = round(load_weight_lb * POUNDS_TO_KILOGRAMS)
     request = Request(
         ROUTING_URL,
         data=json.dumps(body).encode("utf-8"),
