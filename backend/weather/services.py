@@ -1,14 +1,18 @@
 import json
 import math
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from django.core.cache import cache
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 REQUEST_TIMEOUT_SECONDS = 15
+WEATHER_CACHE_TTL_SECONDS = 900
+MAX_429_RETRY_DELAY_SECONDS = 2.0
 KILOMETERS_PER_HOUR_TO_MILES_PER_HOUR = 0.621371192237334
 MILLIMETERS_TO_INCHES = 1 / 25.4
 CENTIMETERS_TO_INCHES = 1 / 2.54
@@ -69,37 +73,56 @@ def _build_request(checkpoints: list[dict[str, Any]]) -> Request:
     )
 
 
-def _fetch_forecasts(checkpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _cache_key(checkpoint: dict[str, Any]) -> str:
+    return f"open_meteo:{round(checkpoint['latitude'], 4):.4f}:{round(checkpoint['longitude'], 4):.4f}"
+
+
+def _retry_delay_seconds(exc: HTTPError) -> float:
+    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+    if retry_after:
+        try:
+            return min(MAX_429_RETRY_DELAY_SECONDS, max(0.1, float(retry_after)))
+        except ValueError:
+            pass
+    return 1.0
+
+
+def _request_forecasts(checkpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
     request = _build_request(checkpoints)
-    try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        code = "provider_rate_limited" if exc.code == 429 else "provider_http_error"
-        message = (
-            "The weather provider rate limit has been reached."
-            if exc.code == 429
-            else "The weather provider could not complete the request."
-        )
-        raise WeatherProviderError(code, message) from exc
-    except TimeoutError as exc:
-        raise WeatherProviderError(
-            "provider_timeout", "The weather provider request timed out."
-        ) from exc
-    except URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
+    for attempt in range(2):
+        try:
+            with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            break
+        except HTTPError as exc:
+            if exc.code == 429 and attempt == 0:
+                time.sleep(_retry_delay_seconds(exc))
+                continue
+            code = "provider_rate_limited" if exc.code == 429 else "provider_http_error"
+            message = (
+                "The weather provider rate limit has been reached."
+                if exc.code == 429
+                else "The weather provider could not complete the request."
+            )
+            raise WeatherProviderError(code, message) from exc
+        except TimeoutError as exc:
             raise WeatherProviderError(
                 "provider_timeout", "The weather provider request timed out."
             ) from exc
-        raise WeatherProviderError(
-            "provider_unavailable",
-            "The weather provider is temporarily unavailable.",
-        ) from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WeatherProviderError(
-            "provider_invalid_response",
-            "The weather provider returned an invalid response.",
-        ) from exc
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise WeatherProviderError(
+                    "provider_timeout", "The weather provider request timed out."
+                ) from exc
+            raise WeatherProviderError(
+                "provider_unavailable",
+                "The weather provider is temporarily unavailable.",
+            ) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WeatherProviderError(
+                "provider_invalid_response",
+                "The weather provider returned an invalid response.",
+            ) from exc
 
     if isinstance(payload, dict):
         forecasts = [payload]
@@ -119,6 +142,27 @@ def _fetch_forecasts(checkpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "The weather provider returned an unexpected number of locations.",
         )
     return forecasts
+
+
+def _fetch_forecasts(checkpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    results: list[dict[str, Any] | None] = [None] * len(checkpoints)
+    uncached: list[tuple[int, str, dict[str, Any]]] = []
+
+    for index, checkpoint in enumerate(checkpoints):
+        key = _cache_key(checkpoint)
+        cached = cache.get(key)
+        if isinstance(cached, dict):
+            results[index] = cached
+        else:
+            uncached.append((index, key, checkpoint))
+
+    if uncached:
+        fetched = _request_forecasts([item[2] for item in uncached])
+        for (index, key, _), forecast in zip(uncached, fetched):
+            cache.set(key, forecast, WEATHER_CACHE_TTL_SECONDS)
+            results[index] = forecast
+
+    return [item for item in results if item is not None]
 
 
 def _parse_forecast_times(times: Any) -> list[datetime] | None:

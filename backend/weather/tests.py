@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
+from django.core.cache import cache
 from rest_framework.test import APITestCase
 
 
@@ -53,6 +54,8 @@ def checkpoint(
 
 
 class CheckpointWeatherApiTests(APITestCase):
+    def setUp(self):
+        cache.clear()
     def post_checkpoints(self, checkpoints):
         return self.client.post(
             "/api/weather/checkpoints/",
@@ -335,3 +338,55 @@ class CheckpointWeatherApiTests(APITestCase):
         item = response.json()["data"]["checkpoints"][0]
         self.assertEqual(item["weather_error"], "provider_invalid_response")
 
+
+    @patch("weather.services.urlopen")
+    def test_cached_forecast_avoids_duplicate_provider_calls(self, mock_urlopen):
+        mock_urlopen.return_value = mock_response(
+            hourly_location(["2026-01-01T10:00"], wind=(20,), rain=(0,), snowfall=(0,))
+        )
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.881,
+                    "longitude": -87.631,
+                    "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+                }
+            ]
+        }
+        first = self.client.post("/api/weather/checkpoints/", payload, format="json")
+        second = self.client.post("/api/weather/checkpoints/", payload, format="json")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(mock_urlopen.call_count, 1)
+
+    @patch("weather.services.time.sleep")
+    @patch("weather.services.urlopen")
+    def test_rate_limit_429_retries_once_and_does_not_cache_error(
+        self, mock_urlopen, mock_sleep
+    ):
+        mock_urlopen.side_effect = HTTPError(
+            "https://api.open-meteo.com/v1/forecast",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "1"},
+            io.BytesIO(b""),
+        )
+        payload = {
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-1",
+                    "sequence_number": 1,
+                    "latitude": 41.881,
+                    "longitude": -87.631,
+                    "estimated_arrival_datetime": "2026-01-01T10:00:00Z",
+                }
+            ]
+        }
+        first = self.client.post("/api/weather/checkpoints/", payload, format="json")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.data["data"]["checkpoints"][0]["weather_status"], "unavailable")
+        self.assertEqual(first.data["data"]["checkpoints"][0]["weather_error"], "provider_rate_limited")
+        self.assertEqual(mock_urlopen.call_count, 2)
+        mock_sleep.assert_called_once_with(1.0)
