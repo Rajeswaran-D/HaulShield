@@ -1,7 +1,8 @@
 import json
+import math
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from django.conf import settings
@@ -9,8 +10,8 @@ from django.conf import settings
 from routing.units import METERS_PER_MILE
 
 
-GEOCODING_URL = "https://api.openrouteservice.org/geocode/search"
-DIRECTIONS_URL = "https://api.openrouteservice.org/v2/directions/driving-car/geojson"
+GEOCODING_URL = "https://api.tomtom.com/search/2/geocode"
+ROUTING_URL = "https://api.tomtom.com/maps/orbis/routing/routes/calculate"
 REQUEST_TIMEOUT_SECONDS = 10
 
 
@@ -22,16 +23,63 @@ class RoutingProviderError(Exception):
         self.status_code = status_code
 
 
-def _request_json(request: Request) -> dict[str, Any]:
-    api_key = settings.OPENROUTESERVICE_API_KEY
+def _tomtom_api_key() -> str:
+    api_key = settings.TOMTOM_API_KEY
     if not api_key:
         raise RoutingProviderError(
             "provider_not_configured",
             "Routing services are not configured.",
             503,
         )
+    return api_key
 
-    request.add_header("Authorization", api_key)
+
+def _is_finite_number(value: Any) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _route_geometry(legs: Any) -> dict[str, Any]:
+    if not isinstance(legs, list) or not legs:
+        raise ValueError("Missing route legs")
+
+    coordinates = []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            raise ValueError("Invalid route leg")
+        path = leg.get("path")
+        if (
+            not isinstance(path, dict)
+            or path.get("type") != "LineString"
+            or not isinstance(path.get("coordinates"), list)
+            or len(path["coordinates"]) < 2
+        ):
+            raise ValueError("Invalid route path")
+        for position in path["coordinates"]:
+            if (
+                not isinstance(position, list)
+                or len(position) != 2
+                or not _is_finite_number(position[0])
+                or not _is_finite_number(position[1])
+                or not -180 <= position[0] <= 180
+                or not -90 <= position[1] <= 90
+            ):
+                raise ValueError("Invalid route coordinate")
+            if not coordinates or position != coordinates[-1]:
+                coordinates.append(position)
+
+    if len(coordinates) < 2:
+        raise ValueError("Route path must contain at least two coordinates")
+    return {"type": "LineString", "coordinates": coordinates}
+
+
+def _request_json(
+    request: Request,
+) -> dict[str, Any]:
     try:
         with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -88,31 +136,34 @@ def _request_json(request: Request) -> dict[str, Any]:
 
 
 def geocode_location(location: str) -> dict[str, Any]:
-    query = urlencode({"text": location, "size": 1})
-    request = Request(f"{GEOCODING_URL}?{query}", method="GET")
+    query = urlencode({"key": _tomtom_api_key(), "limit": 1})
+    encoded_location = quote(location, safe="")
+    request = Request(
+        f"{GEOCODING_URL}/{encoded_location}.json?{query}",
+        method="GET",
+    )
     payload = _request_json(request)
-    features = payload.get("features")
-    if not isinstance(features, list):
+    results = payload.get("results")
+    if not isinstance(results, list):
         raise RoutingProviderError(
             "provider_invalid_response",
             "The routing provider returned an invalid response.",
             502,
         )
-    if not features:
+    if not results:
         raise RoutingProviderError(
             "location_not_found",
             "No matching location was found.",
             404,
         )
 
-    feature = features[0]
+    result = results[0]
     try:
-        coordinates = feature["geometry"]["coordinates"]
-        properties = feature["properties"]
-        longitude, latitude = coordinates
-        display_name = properties.get("label") or properties.get("name")
-        if not display_name:
-            raise KeyError("display_name")
+        position = result["position"]
+        address = result["address"]
+        latitude = position["lat"]
+        longitude = position["lon"]
+        display_name = address["freeformAddress"]
     except (KeyError, TypeError, ValueError) as exc:
         raise RoutingProviderError(
             "provider_invalid_response",
@@ -120,9 +171,12 @@ def geocode_location(location: str) -> dict[str, Any]:
             502,
         ) from exc
     if (
-        not isinstance(latitude, (int, float))
-        or not isinstance(longitude, (int, float))
+        not _is_finite_number(latitude)
+        or not _is_finite_number(longitude)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
         or not isinstance(display_name, str)
+        or not display_name.strip()
     ):
         raise RoutingProviderError(
             "provider_invalid_response",
@@ -140,56 +194,73 @@ def geocode_location(location: str) -> dict[str, Any]:
 def get_alternative_routes(
     origin: dict[str, float], destination: dict[str, float]
 ) -> list[dict[str, Any]]:
+    api_key = _tomtom_api_key()
     body = {
-        "coordinates": [
-            [origin["longitude"], origin["latitude"]],
-            [destination["longitude"], destination["latitude"]],
-        ],
-        "alternative_routes": {
-            "target_count": 3,
-            "share_factor": 0.6,
-            "weight_factor": 1.4,
+        "routePlanningLocations": {
+            "origin": {
+                "type": "Point",
+                "coordinates": [origin["longitude"], origin["latitude"]],
+            },
+            "destination": {
+                "type": "Point",
+                "coordinates": [
+                    destination["longitude"],
+                    destination["latitude"],
+                ],
+            },
         },
+        "maxPathAlternativeRoutes": 2,
     }
     request = Request(
-        DIRECTIONS_URL,
+        ROUTING_URL,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "TomTom-Api-Key": api_key,
+            "TomTom-Api-Version": "3",
+            "Attributes": "routes,routes.legs.path",
+        },
         method="POST",
     )
     payload = _request_json(request)
-    features = payload.get("features")
-    if not isinstance(features, list):
+    routes = payload.get("routes")
+    if not isinstance(routes, list):
         raise RoutingProviderError(
             "provider_invalid_response",
             "The routing provider returned an invalid response.",
             502,
         )
-    if not features:
+    if not routes:
         raise RoutingProviderError(
             "no_routes_found",
             "The routing provider found no routes for these locations.",
             404,
         )
 
-    routes = []
-    for index, feature in enumerate(features[:3]):
+    normalized_routes = []
+    for index, route in enumerate(routes[:3]):
+        if not isinstance(route, dict):
+            raise RoutingProviderError(
+                "provider_invalid_response",
+                "The routing provider returned an invalid route.",
+                502,
+            )
         try:
-            geometry = feature["geometry"]
-            properties = feature["properties"]
-            summary = properties["summary"]
-            distance_meters = summary["distance"]
-            duration_seconds = summary["duration"]
-            route_id = feature.get("id") or f"route-{index + 1}"
+            provider_summary = route["summary"]
+            geometry = _route_geometry(route["legs"])
+            distance_meters = provider_summary["lengthInMeters"]
+            duration_seconds = provider_summary["travelDurationInSeconds"]
+            route_id = route.get("id") or f"route-{index + 1}"
             if (
-                not isinstance(geometry, dict)
-                or not isinstance(geometry.get("type"), str)
-                or "coordinates" not in geometry
-                or not isinstance(distance_meters, (int, float))
-                or not isinstance(duration_seconds, (int, float))
-                or not isinstance(summary, dict)
+                not isinstance(provider_summary, dict)
+                or not _is_finite_number(distance_meters)
+                or distance_meters <= 0
+                or not _is_finite_number(duration_seconds)
+                or duration_seconds <= 0
             ):
                 raise ValueError("Invalid route feature")
+            if not isinstance(route_id, (str, int)) or isinstance(route_id, bool):
+                raise ValueError("Invalid route ID")
         except (KeyError, TypeError, ValueError) as exc:
             raise RoutingProviderError(
                 "provider_invalid_response",
@@ -197,7 +268,12 @@ def get_alternative_routes(
                 502,
             ) from exc
 
-        routes.append(
+        summary = {
+            **provider_summary,
+            "distance": distance_meters,
+            "duration": duration_seconds,
+        }
+        normalized_routes.append(
             {
                 "route_id": str(route_id),
                 "geometry": geometry,
@@ -208,4 +284,4 @@ def get_alternative_routes(
                 "summary": summary,
             }
         )
-    return routes
+    return normalized_routes

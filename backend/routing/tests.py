@@ -1,14 +1,15 @@
 import io
 import json
-from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import MagicMock, patch
 
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from geographiclib.geodesic import Geodesic
 
-from routing.services import METERS_PER_MILE
+from routing.services import METERS_PER_MILE, ROUTING_URL
 
 
 def route_geometry(distance_miles):
@@ -33,38 +34,51 @@ def provider_response(payload):
 
 def route_feature(route_id, distance, duration):
     return {
-        "type": "Feature",
         "id": route_id,
-        "geometry": {
-            "type": "LineString",
-            "coordinates": [[-0.1, 51.5], [-0.12, 51.52]],
-        },
-        "properties": {
-            "summary": {"distance": distance, "duration": duration},
+        "legs": [
+            {
+                "path": {
+                    "type": "LineString",
+                    "coordinates": [[-0.1, 51.5], [-0.12, 51.52]],
+                }
+            }
+        ],
+        "summary": {
+            "lengthInMeters": distance,
+            "travelDurationInSeconds": duration,
         },
     }
 
 
-@override_settings(OPENROUTESERVICE_API_KEY="test-api-key")
+@override_settings(TOMTOM_API_KEY="test-api-key")
 class RoutingApiTests(APITestCase):
     def test_geocode_success(self):
         payload = {
-            "features": [
+            "results": [
                 {
-                    "geometry": {"coordinates": [-0.1276, 51.5072]},
-                    "properties": {"label": "London, United Kingdom"},
+                    "position": {"lat": 51.5072, "lon": -0.1276},
+                    "address": {"freeformAddress": "London, United Kingdom"},
                 }
             ]
         }
         with patch(
             "routing.services.urlopen", return_value=provider_response(payload)
-        ):
+        ) as mock_urlopen:
             response = self.client.post(
                 "/api/routes/geocode/",
                 {"location": "London"},
                 format="json",
             )
 
+        provider_request = mock_urlopen.call_args.args[0]
+        parsed_url = urlsplit(provider_request.full_url)
+        self.assertEqual(
+            parsed_url.path,
+            "/search/2/geocode/London.json",
+        )
+        self.assertEqual(parse_qs(parsed_url.query)["key"], ["test-api-key"])
+        self.assertEqual(parse_qs(parsed_url.query)["limit"], ["1"])
+        self.assertIsNone(provider_request.get_header("Authorization"))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
@@ -77,10 +91,40 @@ class RoutingApiTests(APITestCase):
             },
         )
 
+    def test_geocode_missing_or_malformed_provider_fields_are_rejected(self):
+        for payload in (
+            {},
+            {
+                "results": [
+                    {
+                        "position": {"lat": 91, "lon": -0.1},
+                        "address": {"freeformAddress": "Bad"},
+                    }
+                ]
+            },
+            {"results": [{"position": {"lat": 51.5, "lon": -0.1}, "address": {}}]},
+        ):
+            with self.subTest(payload=payload):
+                with patch(
+                    "routing.services.urlopen",
+                    return_value=provider_response(payload),
+                ):
+                    response = self.client.post(
+                        "/api/routes/geocode/",
+                        {"location": "London"},
+                        format="json",
+                    )
+
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(
+                    response.json()["error"]["code"],
+                    "provider_invalid_response",
+                )
+
     def test_invalid_location_returns_not_found(self):
         with patch(
             "routing.services.urlopen",
-            return_value=provider_response({"features": []}),
+            return_value=provider_response({"results": []}),
         ):
             response = self.client.post(
                 "/api/routes/geocode/",
@@ -103,9 +147,68 @@ class RoutingApiTests(APITestCase):
 
     def test_three_routes_are_returned(self):
         payload = {
-            "features": [
+            "routes": [
                 route_feature(f"route-{index}", 1609.344 * index, 60 * index)
                 for index in range(1, 4)
+            ]
+        }
+        with patch(
+            "routing.services.urlopen", return_value=provider_response(payload)
+        ) as mock_urlopen:
+            response = self.client.post(
+                "/api/routes/alternatives/",
+                {
+                    "origin": {"latitude": 51.5, "longitude": -0.1},
+                    "destination": {"latitude": 51.52, "longitude": -0.12},
+                },
+                format="json",
+            )
+
+        provider_request = mock_urlopen.call_args.args[0]
+        self.assertEqual(
+            provider_request.full_url,
+            ROUTING_URL,
+        )
+        headers = {
+            name.lower(): value for name, value in provider_request.header_items()
+        }
+        self.assertEqual(headers["tomtom-api-key"], "test-api-key")
+        self.assertEqual(headers["tomtom-api-version"], "3")
+        self.assertEqual(headers["attributes"], "routes,routes.legs.path")
+        self.assertNotIn("authorization", headers)
+        request_body = json.loads(provider_request.data.decode("utf-8"))
+        self.assertEqual(
+            request_body["routePlanningLocations"]["origin"]["coordinates"],
+            [-0.1, 51.5],
+        )
+        self.assertEqual(
+            request_body["routePlanningLocations"]["destination"]["coordinates"],
+            [-0.12, 51.52],
+        )
+        self.assertEqual(request_body["maxPathAlternativeRoutes"], 2)
+        self.assertEqual(response.status_code, 200)
+        routes = response.json()["data"]["routes"]
+        self.assertEqual(len(routes), 3)
+        self.assertEqual(routes[0]["route_id"], "route-1")
+        self.assertEqual(routes[0]["geometry"]["type"], "LineString")
+        self.assertEqual(
+            routes[0]["geometry"]["coordinates"],
+            [[-0.1, 51.5], [-0.12, 51.52]],
+        )
+        self.assertEqual(
+            routes[0]["summary"]["distance"],
+            routes[0]["distance_meters"],
+        )
+        self.assertEqual(
+            routes[0]["summary"]["duration"],
+            routes[0]["duration_seconds"],
+        )
+
+    def test_two_provider_routes_are_returned_without_fabrication(self):
+        payload = {
+            "routes": [
+                route_feature(f"route-{index}", 1000 * index, 60 * index)
+                for index in range(1, 3)
             ]
         }
         with patch(
@@ -121,13 +224,67 @@ class RoutingApiTests(APITestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        routes = response.json()["data"]["routes"]
-        self.assertEqual(len(routes), 3)
-        self.assertEqual(routes[0]["route_id"], "route-1")
-        self.assertEqual(routes[0]["geometry"]["type"], "LineString")
+        self.assertEqual(len(response.json()["data"]["routes"]), 2)
+
+    def test_malformed_route_geometry_or_summary_is_rejected(self):
+        valid_route = route_feature("malformed", 1000, 90)
+        malformed_routes = (
+            {
+                **valid_route,
+                "legs": [
+                    {
+                        "path": {
+                            "type": "Point",
+                            "coordinates": [-0.1, 51.5],
+                        }
+                    }
+                ],
+            },
+            {
+                **valid_route,
+                "legs": [
+                    {
+                        "path": {
+                            "type": "LineString",
+                            "coordinates": [[181, 51.5], [-0.12, 51.52]],
+                        }
+                    }
+                ],
+            },
+            {
+                **valid_route,
+                "summary": {"lengthInMeters": 1000},
+            },
+            {"summary": valid_route["summary"]},
+        )
+        for malformed_route in malformed_routes:
+            with self.subTest(route=malformed_route):
+                with patch(
+                    "routing.services.urlopen",
+                    return_value=provider_response(
+                        {"routes": [malformed_route]}
+                    ),
+                ):
+                    response = self.client.post(
+                        "/api/routes/alternatives/",
+                        {
+                            "origin": {"latitude": 51.5, "longitude": -0.1},
+                            "destination": {
+                                "latitude": 51.52,
+                                "longitude": -0.12,
+                            },
+                        },
+                        format="json",
+                    )
+
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(
+                    response.json()["error"]["code"],
+                    "provider_invalid_response",
+                )
 
     def test_fewer_than_three_provider_routes_are_not_fabricated(self):
-        payload = {"features": [route_feature("only-route", 1000, 90)]}
+        payload = {"routes": [route_feature("only-route", 1000, 90)]}
         with patch(
             "routing.services.urlopen", return_value=provider_response(payload)
         ):
@@ -146,7 +303,7 @@ class RoutingApiTests(APITestCase):
     def test_no_routes_returns_not_found(self):
         with patch(
             "routing.services.urlopen",
-            return_value=provider_response({"features": []}),
+            return_value=provider_response({"routes": []}),
         ):
             response = self.client.post(
                 "/api/routes/alternatives/",
@@ -249,7 +406,7 @@ class RoutingApiTests(APITestCase):
             "provider_rate_limited",
         )
 
-    @override_settings(OPENROUTESERVICE_API_KEY="")
+    @override_settings(TOMTOM_API_KEY="")
     def test_missing_api_key_returns_configuration_error(self):
         with patch("routing.services.urlopen") as mock_urlopen:
             response = self.client.post(
@@ -266,7 +423,7 @@ class RoutingApiTests(APITestCase):
         mock_urlopen.assert_not_called()
 
     def test_distance_and_duration_conversions(self):
-        payload = {"features": [route_feature("conversion", METERS_PER_MILE, 90)]}
+        payload = {"routes": [route_feature("conversion", METERS_PER_MILE, 90)]}
         with patch(
             "routing.services.urlopen", return_value=provider_response(payload)
         ):
