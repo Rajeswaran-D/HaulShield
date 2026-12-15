@@ -1,0 +1,337 @@
+import io
+import json
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from rest_framework.test import APITestCase
+
+
+def hourly_location(
+    times,
+    wind=(10,),
+    rain=(2,),
+    snowfall=(0.5,),
+):
+    return {
+        "hourly_units": {
+            "time": "iso8601",
+            "wind_speed_10m": "km/h",
+            "rain": "mm",
+            "snowfall": "cm",
+        },
+        "hourly": {
+            "time": list(times),
+            "wind_speed_10m": list(wind),
+            "rain": list(rain),
+            "snowfall": list(snowfall),
+        },
+    }
+
+
+def mock_response(payload):
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps(payload).encode("utf-8")
+    return response
+
+
+def checkpoint(
+    checkpoint_id="checkpoint-1",
+    sequence_number=1,
+    latitude=51.5,
+    longitude=-0.1,
+    arrival="2026-01-01T10:30:00+00:00",
+):
+    return {
+        "checkpoint_id": checkpoint_id,
+        "sequence_number": sequence_number,
+        "latitude": latitude,
+        "longitude": longitude,
+        "estimated_arrival_datetime": arrival,
+    }
+
+
+class CheckpointWeatherApiTests(APITestCase):
+    def post_checkpoints(self, checkpoints):
+        return self.client.post(
+            "/api/weather/checkpoints/",
+            {"checkpoints": checkpoints},
+            format="json",
+        )
+
+    def test_successful_weather_retrieval(self):
+        provider_data = hourly_location(
+            ["2026-01-01T10:00"],
+            wind=(10,),
+            rain=(2,),
+            snowfall=(0.5,),
+        )
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(provider_data),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        self.assertEqual(response.status_code, 200)
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["checkpoint_id"], "checkpoint-1")
+        self.assertEqual(item["sequence"], 1)
+        self.assertEqual(item["weather_status"], "available")
+        self.assertEqual(item["weather_source"], "open-meteo")
+        self.assertEqual(item["forecast_timestamp"], "2026-01-01T10:00:00+00:00")
+        self.assertIsNone(item["weather_error"])
+
+    def test_wind_speed_is_converted_from_kmh_to_mph(self):
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(
+                hourly_location(["2026-01-01T10:00"], wind=(100,))
+            ),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["wind_mph"], 62.14)
+
+    def test_rainfall_is_converted_from_mm_to_inches_per_hour(self):
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(
+                hourly_location(["2026-01-01T10:00"], rain=(25.4,))
+            ),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["rain_in_per_hour"], 1)
+
+    def test_snowfall_is_converted_from_cm_to_inches_per_hour(self):
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(
+                hourly_location(["2026-01-01T10:00"], snowfall=(2.54,))
+            ),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["snow_in_per_hour"], 1)
+
+    def test_each_checkpoint_uses_its_own_arrival_hour(self):
+        locations = [
+            hourly_location(
+                ["2026-01-01T10:00", "2026-01-01T11:00"],
+                wind=(10, 20),
+            ),
+            hourly_location(
+                ["2026-01-01T10:00", "2026-01-01T11:00"],
+                wind=(30, 40),
+            ),
+        ]
+        checkpoints = [
+            checkpoint(arrival="2026-01-01T10:15:00+00:00"),
+            checkpoint(
+                checkpoint_id="checkpoint-2",
+                sequence_number=2,
+                arrival="2026-01-01T11:45:00+00:00",
+            ),
+        ]
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(locations),
+        ):
+            response = self.post_checkpoints(checkpoints)
+
+        items = response.json()["data"]["checkpoints"]
+        self.assertEqual(
+            [item["forecast_timestamp"] for item in items],
+            [
+                "2026-01-01T10:00:00+00:00",
+                "2026-01-01T11:00:00+00:00",
+            ],
+        )
+        self.assertEqual([item["wind_mph"] for item in items], [6.21, 24.85])
+
+    def test_multiple_checkpoints_are_batched_into_one_request(self):
+        provider_data = [
+            hourly_location(["2026-01-01T10:00"]),
+            hourly_location(["2026-01-01T10:00"]),
+        ]
+        checkpoints = [
+            checkpoint(latitude=1, longitude=2),
+            checkpoint(
+                checkpoint_id="checkpoint-2",
+                sequence_number=2,
+                latitude=3,
+                longitude=4,
+            ),
+        ]
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(provider_data),
+        ) as mock_urlopen:
+            response = self.post_checkpoints(checkpoints)
+
+        self.assertEqual(response.status_code, 200)
+        mock_urlopen.assert_called_once()
+        request = mock_urlopen.call_args.args[0]
+        query = parse_qs(urlsplit(request.full_url).query)
+        self.assertEqual(query["latitude"], ["1.00000000,3.00000000"])
+        self.assertEqual(query["longitude"], ["2.00000000,4.00000000"])
+        self.assertEqual(query["timezone"], ["UTC"])
+
+    def test_missing_hourly_value_marks_checkpoint_unavailable(self):
+        provider_data = hourly_location(
+            ["2026-01-01T10:00"],
+            wind=(10,),
+            rain=(None,),
+            snowfall=(0.5,),
+        )
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(provider_data),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "missing_hourly_value")
+        self.assertIsNone(item["rain_in_per_hour"])
+        self.assertIsNotNone(item["wind_mph"])
+
+    def test_arrival_outside_forecast_window_is_unavailable(self):
+        provider_data = hourly_location(["2026-01-01T10:00"])
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(provider_data),
+        ):
+            response = self.post_checkpoints(
+                [checkpoint(arrival="2026-01-20T10:30:00+00:00")]
+            )
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "forecast_unavailable")
+        self.assertIsNone(item["forecast_timestamp"])
+        self.assertIsNone(item["wind_mph"])
+
+    def test_provider_timeout_marks_weather_unavailable(self):
+        with patch(
+            "weather.services.urlopen",
+            side_effect=TimeoutError("internal timeout detail"),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "provider_timeout")
+        self.assertNotIn("internal timeout detail", response.content.decode())
+
+    def test_provider_http_error_marks_weather_unavailable(self):
+        provider_error = HTTPError(
+            "https://api.open-meteo.com",
+            503,
+            "Service Unavailable",
+            None,
+            io.BytesIO(b"private provider response"),
+        )
+        with patch(
+            "weather.services.urlopen",
+            side_effect=provider_error,
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "provider_http_error")
+        self.assertNotIn("private provider response", response.content.decode())
+
+    def test_invalid_provider_response_marks_weather_unavailable(self):
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response({"unexpected": "shape"}),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_status"], "unavailable")
+        self.assertEqual(item["weather_error"], "provider_invalid_response")
+
+    def test_timezone_is_sent_as_utc_and_arrival_offset_is_preserved(self):
+        provider_data = hourly_location(["2026-01-01T10:00"])
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(provider_data),
+        ) as mock_urlopen:
+            response = self.post_checkpoints(
+                [
+                    checkpoint(
+                        arrival="2026-01-01T15:45:00+05:30",
+                    )
+                ]
+            )
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(
+            item["estimated_arrival"],
+            "2026-01-01T15:45:00+05:30",
+        )
+        self.assertEqual(
+            item["forecast_timestamp"],
+            "2026-01-01T10:00:00+00:00",
+        )
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(
+            parse_qs(urlsplit(request.full_url).query)["timezone"],
+            ["UTC"],
+        )
+
+    def test_empty_or_invalid_checkpoint_input_is_rejected(self):
+        empty_response = self.post_checkpoints([])
+        self.assertEqual(empty_response.status_code, 400)
+
+        invalid_response = self.post_checkpoints(
+            [
+                checkpoint(
+                    latitude=91,
+                    arrival="2026-01-01T10:30:00",
+                )
+            ]
+        )
+        self.assertEqual(invalid_response.status_code, 400)
+        self.assertEqual(
+            invalid_response.json()["error"]["code"],
+            "validation_error",
+        )
+
+    def test_missing_hourly_arrays_are_unavailable(self):
+        incomplete = {
+            "hourly_units": {
+                "wind_speed_10m": "km/h",
+                "rain": "mm",
+                "snowfall": "cm",
+            },
+            "hourly": {"time": ["2026-01-01T10:00"]},
+        }
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response(incomplete),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_error"], "missing_hourly_value")
+
+    def test_unexpected_batch_size_is_unavailable(self):
+        incomplete = hourly_location(["2026-01-01T10:00"])
+        with patch(
+            "weather.services.urlopen",
+            return_value=mock_response([incomplete, incomplete]),
+        ):
+            response = self.post_checkpoints([checkpoint()])
+
+        item = response.json()["data"]["checkpoints"][0]
+        self.assertEqual(item["weather_error"], "provider_invalid_response")
+

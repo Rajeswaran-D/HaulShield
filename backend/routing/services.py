@@ -6,11 +6,12 @@ from urllib.request import Request, urlopen
 
 from django.conf import settings
 
+from routing.units import METERS_PER_MILE
+
 
 GEOCODING_URL = "https://api.openrouteservice.org/geocode/search"
 DIRECTIONS_URL = "https://api.openrouteservice.org/v2/directions/driving-car/geojson"
 REQUEST_TIMEOUT_SECONDS = 10
-METERS_PER_MILE = 1609.344
 
 
 class RoutingProviderError(Exception):

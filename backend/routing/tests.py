@@ -6,7 +6,22 @@ from urllib.error import HTTPError, URLError
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
+from geographiclib.geodesic import Geodesic
+
 from routing.services import METERS_PER_MILE
+
+
+def route_geometry(distance_miles):
+    endpoint = Geodesic.WGS84.Direct(
+        0,
+        0,
+        90,
+        distance_miles * METERS_PER_MILE,
+    )
+    return {
+        "type": "LineString",
+        "coordinates": [[0, 0], [endpoint["lon2"], endpoint["lat2"]]],
+    }
 
 
 def provider_response(payload):
@@ -267,3 +282,223 @@ class RoutingApiTests(APITestCase):
         route = response.json()["data"]["routes"][0]
         self.assertEqual(route["distance_miles"], 1)
         self.assertEqual(route["duration_minutes"], 1.5)
+
+
+class CheckpointApiTests(APITestCase):
+    def make_request_data(
+        self,
+        distance_miles=75,
+        interval_miles=10,
+        duration_seconds=7500,
+        departure_datetime="2026-01-01T08:00:00+00:00",
+    ):
+        return {
+            "geometry": route_geometry(distance_miles),
+            "distance_meters": distance_miles * METERS_PER_MILE,
+            "duration_seconds": duration_seconds,
+            "departure_datetime": departure_datetime,
+            "checkpoint_interval_miles": interval_miles,
+        }
+
+    def post_checkpoints(self, data):
+        return self.client.post(
+            "/api/routes/checkpoints/",
+            data,
+            format="json",
+        )
+
+    def test_supported_intervals_generate_expected_checkpoints(self):
+        expected = {
+            10: [10, 20, 30, 40, 50, 60, 70, 75],
+            25: [25, 50, 75],
+            50: [50, 75],
+        }
+        for interval, expected_distances in expected.items():
+            with self.subTest(interval=interval):
+                response = self.post_checkpoints(
+                    self.make_request_data(interval_miles=interval)
+                )
+
+                self.assertEqual(response.status_code, 200)
+                checkpoints = response.json()["data"]["checkpoints"]
+                actual_distances = [
+                    round(item["cumulative_distance_miles"], 6)
+                    for item in checkpoints
+                ]
+                self.assertEqual(actual_distances, expected_distances)
+
+    def test_checkpoint_coordinates_follow_geodesic_route(self):
+        response = self.post_checkpoints(
+            self.make_request_data(distance_miles=25, interval_miles=10)
+        )
+        checkpoint = response.json()["data"]["checkpoints"][0]
+        expected = Geodesic.WGS84.Direct(
+            0,
+            0,
+            90,
+            10 * METERS_PER_MILE,
+        )
+
+        self.assertAlmostEqual(checkpoint["latitude"], expected["lat2"], places=8)
+        self.assertAlmostEqual(checkpoint["longitude"], expected["lon2"], places=8)
+
+    def test_cumulative_distances_account_for_route_geometry(self):
+        response = self.post_checkpoints(
+            self.make_request_data(distance_miles=25, interval_miles=10)
+        )
+        checkpoints = response.json()["data"]["checkpoints"]
+
+        self.assertEqual(
+            [round(item["cumulative_distance_miles"], 6) for item in checkpoints],
+            [10, 20, 25],
+        )
+
+    def test_eta_uses_distance_proportional_duration(self):
+        response = self.post_checkpoints(
+            self.make_request_data(
+                distance_miles=25,
+                interval_miles=10,
+                duration_seconds=10_000,
+            )
+        )
+        data = response.json()["data"]
+
+        self.assertEqual(data["eta_method"], "distance_proportional")
+        self.assertEqual(
+            data["checkpoints"][0]["estimated_arrival_datetime"],
+            "2026-01-01T09:06:40+00:00",
+        )
+        self.assertEqual(
+            data["checkpoints"][-1]["estimated_arrival_datetime"],
+            "2026-01-01T10:46:40+00:00",
+        )
+
+    def test_final_destination_is_added_when_interval_does_not_divide_route(self):
+        geometry = route_geometry(23)
+        response = self.post_checkpoints(
+            self.make_request_data(distance_miles=23, interval_miles=10)
+        )
+        data = response.json()["data"]
+        checkpoints = data["checkpoints"]
+        destination_longitude, destination_latitude = geometry["coordinates"][-1]
+
+        self.assertEqual(
+            [round(item["cumulative_distance_miles"], 6) for item in checkpoints],
+            [10, 20, 23],
+        )
+        self.assertEqual(checkpoints[-1]["longitude"], destination_longitude)
+        self.assertEqual(checkpoints[-1]["latitude"], destination_latitude)
+        self.assertEqual(data["geometry"], geometry)
+
+    def test_checkpoints_account_for_each_route_segment(self):
+        first_turn = Geodesic.WGS84.Direct(
+            0,
+            0,
+            90,
+            10 * METERS_PER_MILE,
+        )
+        destination = Geodesic.WGS84.Direct(
+            first_turn["lat2"],
+            first_turn["lon2"],
+            0,
+            10 * METERS_PER_MILE,
+        )
+        geometry = {
+            "type": "LineString",
+            "coordinates": [
+                [0, 0],
+                [first_turn["lon2"], first_turn["lat2"]],
+                [destination["lon2"], destination["lat2"]],
+            ],
+        }
+        response = self.post_checkpoints(
+            {
+                "geometry": geometry,
+                "distance_meters": 20 * METERS_PER_MILE,
+                "duration_seconds": 2000,
+                "departure_datetime": "2026-01-01T08:00:00+00:00",
+                "checkpoint_interval_miles": 10,
+            }
+        )
+        checkpoints = response.json()["data"]["checkpoints"]
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(checkpoints), 2)
+        self.assertAlmostEqual(checkpoints[0]["longitude"], first_turn["lon2"])
+        self.assertAlmostEqual(checkpoints[0]["latitude"], first_turn["lat2"])
+        self.assertAlmostEqual(checkpoints[0]["cumulative_distance_miles"], 10)
+        self.assertAlmostEqual(checkpoints[1]["cumulative_distance_miles"], 20)
+
+    def test_timezone_offset_is_preserved_in_arrival_times(self):
+        response = self.post_checkpoints(
+            self.make_request_data(
+                distance_miles=25,
+                interval_miles=10,
+                duration_seconds=10_000,
+                departure_datetime="2026-01-01T08:00:00+05:30",
+            )
+        )
+
+        self.assertEqual(
+            response.json()["data"]["checkpoints"][0]["estimated_arrival_datetime"],
+            "2026-01-01T09:06:40+05:30",
+        )
+
+    def test_invalid_or_empty_geometry_returns_validation_error(self):
+        for geometry in (
+            {"type": "LineString", "coordinates": []},
+            {"type": "Polygon", "coordinates": []},
+            {
+                "type": "LineString",
+                "coordinates": [[181, 0], [182, 0]],
+            },
+        ):
+            with self.subTest(geometry=geometry):
+                data = self.make_request_data()
+                data["geometry"] = geometry
+                response = self.post_checkpoints(data)
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.json()["error"]["code"],
+                    "validation_error",
+                )
+
+    def test_invalid_checkpoint_interval_is_rejected(self):
+        response = self.post_checkpoints(
+            self.make_request_data(interval_miles=15)
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(
+            "checkpoint_interval_miles",
+            response.json()["error"]["details"],
+        )
+
+    def test_invalid_departure_datetime_is_rejected(self):
+        for departure_datetime in (
+            "not-a-datetime",
+            "2026-01-01T08:00:00",
+        ):
+            with self.subTest(departure_datetime=departure_datetime):
+                response = self.post_checkpoints(
+                    self.make_request_data(departure_datetime=departure_datetime)
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(
+                    "departure_datetime",
+                    response.json()["error"]["details"],
+                )
+
+    def test_zero_duration_and_inconsistent_distance_are_rejected(self):
+        zero_duration = self.make_request_data(duration_seconds=0)
+        response = self.post_checkpoints(zero_duration)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("duration_seconds", response.json()["error"]["details"])
+
+        inconsistent_distance = self.make_request_data()
+        inconsistent_distance["distance_meters"] *= 2
+        response = self.post_checkpoints(inconsistent_distance)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("distance_meters", response.json()["error"]["details"])
