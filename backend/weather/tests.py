@@ -5,6 +5,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from django.core.cache import cache
+from django.test import override_settings
 from rest_framework.test import APITestCase
 
 
@@ -53,6 +54,7 @@ def checkpoint(
     }
 
 
+@override_settings(WEATHERAPI_KEY="", OPENWEATHER_API_KEY="")
 class CheckpointWeatherApiTests(APITestCase):
     def setUp(self):
         cache.clear()
@@ -392,6 +394,7 @@ class CheckpointWeatherApiTests(APITestCase):
         mock_sleep.assert_called_once_with(1.0)
 
 
+@override_settings(OPENWEATHER_API_KEY="")
 class WeatherApiPrimaryAndFallbackTests(APITestCase):
     def setUp(self):
         cache.clear()
@@ -509,6 +512,7 @@ class WeatherApiPrimaryAndFallbackTests(APITestCase):
         mock_urlopen.side_effect = [
             mock_response(self._weatherapi_payload(1767261600)),
             mock_response(self._weatherapi_payload(1767261600)),
+            mock_response(hourly_location(["2026-01-01T10:00"])),
         ]
         payload = {
             "checkpoints": [
@@ -536,4 +540,4 @@ class WeatherApiPrimaryAndFallbackTests(APITestCase):
         self.assertEqual(items[0]["weather_status"], "available")
         self.assertEqual(items[1]["weather_status"], "unavailable")
         self.assertEqual(items[1]["weather_error"], "forecast_unavailable")
-        self.assertEqual(mock_urlopen.call_count, 2)
+        self.assertEqual(mock_urlopen.call_count, 3)

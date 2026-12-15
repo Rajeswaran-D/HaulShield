@@ -12,6 +12,7 @@ from django.core.cache import cache
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHERAPI_FORECAST_URL = "https://api.weatherapi.com/v1/forecast.json"
+OPENWEATHER_FORECAST_URL = "https://api.openweathermap.org/data/2.5/forecast"
 REQUEST_TIMEOUT_SECONDS = 15
 WEATHER_CACHE_TTL_SECONDS = 900
 MAX_429_RETRY_DELAY_SECONDS = 2.0
@@ -21,6 +22,7 @@ MILLIMETERS_TO_INCHES = 1 / 25.4
 CENTIMETERS_TO_INCHES = 1 / 2.54
 WEATHER_SOURCE = "open-meteo"
 WEATHERAPI_SOURCE = "weatherapi"
+OPENWEATHER_SOURCE = "openweathermap"
 HOURLY_UNITS = {
     "wind_speed_10m": "km/h",
     "rain": "mm",
@@ -413,6 +415,112 @@ def _weather_for_checkpoint_weatherapi(
     }
 
 
+def _openweather_cache_key(checkpoint: dict[str, Any]) -> str:
+    return f"openweather:{round(checkpoint['latitude'], 4):.4f}:{round(checkpoint['longitude'], 4):.4f}"
+
+
+def _fetch_openweather_forecast(
+    checkpoint: dict[str, Any], api_key: str
+) -> dict[str, Any]:
+    key = _openweather_cache_key(checkpoint)
+    cached = cache.get(key)
+    if isinstance(cached, dict):
+        return cached
+
+    query = urlencode(
+        {
+            "lat": f"{checkpoint['latitude']:.6f}",
+            "lon": f"{checkpoint['longitude']:.6f}",
+            "appid": api_key,
+            "units": "imperial",
+        }
+    )
+    request = Request(
+        f"{OPENWEATHER_FORECAST_URL}?{query}",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        code = "provider_rate_limited" if exc.code == 429 else "provider_http_error"
+        raise WeatherProviderError(code, "OpenWeatherMap request failed.") from exc
+    except TimeoutError as exc:
+        raise WeatherProviderError("provider_timeout", "OpenWeatherMap timed out.") from exc
+    except URLError as exc:
+        raise WeatherProviderError("provider_unavailable", "OpenWeatherMap unavailable.") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WeatherProviderError("provider_invalid_response", "Invalid OpenWeatherMap response.") from exc
+
+    if not isinstance(payload, dict):
+        raise WeatherProviderError("provider_invalid_response", "Invalid OpenWeatherMap response.")
+    cache.set(key, payload, WEATHER_CACHE_TTL_SECONDS)
+    return payload
+
+
+def _weather_for_checkpoint_openweather(
+    checkpoint: dict[str, Any], payload: dict[str, Any]
+) -> dict[str, Any]:
+    entries = payload.get("list")
+    if not isinstance(entries, list) or not entries:
+        return {
+            **_unavailable_checkpoint(checkpoint, "provider_invalid_response"),
+            "weather_source": OPENWEATHER_SOURCE,
+        }
+
+    arrival_utc = checkpoint["estimated_arrival_datetime"].astimezone(timezone.utc)
+    forecast_hour = arrival_utc.replace(minute=0, second=0, microsecond=0)
+    target_epoch = int(forecast_hour.timestamp())
+
+    best_entry = None
+    best_diff = None
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("dt"), (int, float)):
+            continue
+        diff = abs(int(entry["dt"]) - target_epoch)
+        if diff <= 5400 and (best_diff is None or diff < best_diff):
+            best_diff = diff
+            best_entry = entry
+
+    if best_entry is None:
+        return {
+            **_unavailable_checkpoint(checkpoint, "forecast_unavailable"),
+            "weather_source": OPENWEATHER_SOURCE,
+        }
+
+    wind_obj = best_entry.get("wind") if isinstance(best_entry.get("wind"), dict) else {}
+    wind_mph = _finite_number(wind_obj.get("speed"))
+    if wind_mph is not None:
+        wind_mph = round(wind_mph, 2)
+
+    rain_obj = best_entry.get("rain") if isinstance(best_entry.get("rain"), dict) else {}
+    snow_obj = best_entry.get("snow") if isinstance(best_entry.get("snow"), dict) else {}
+    rain_3h_mm = _finite_number(rain_obj.get("3h")) if "3h" in rain_obj else 0.0
+    snow_3h_mm = _finite_number(snow_obj.get("3h")) if "3h" in snow_obj else 0.0
+    rain_inches = round((rain_3h_mm / 3.0) * MILLIMETERS_TO_INCHES, 4) if rain_3h_mm is not None else None
+    snow_inches = round((snow_3h_mm / 3.0) * MILLIMETERS_TO_INCHES, 4) if snow_3h_mm is not None else None
+
+    weather_available = all(
+        value is not None for value in (wind_mph, rain_inches, snow_inches)
+    )
+    matched_ts = datetime.fromtimestamp(int(best_entry["dt"]), tz=timezone.utc).isoformat()
+    return {
+        "checkpoint_id": checkpoint["checkpoint_id"],
+        "sequence": checkpoint["sequence_number"],
+        "latitude": checkpoint["latitude"],
+        "longitude": checkpoint["longitude"],
+        "estimated_arrival": checkpoint["estimated_arrival_datetime"].isoformat(),
+        "forecast_timestamp": matched_ts,
+        "wind_mph": wind_mph,
+        "rain_in_per_hour": rain_inches,
+        "snow_in_per_hour": snow_inches,
+        "weather_status": "available" if weather_available else "unavailable",
+        "weather_source": OPENWEATHER_SOURCE,
+        "weather_error": None if weather_available else "missing_hourly_value",
+    }
+
+
 def _should_fallback_to_open_meteo(error_code: str) -> bool:
     return error_code in {
         "provider_rate_limited",
@@ -425,46 +533,60 @@ def _should_fallback_to_open_meteo(error_code: str) -> bool:
 def get_checkpoint_weather(
     checkpoints: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    results: list[dict[str, Any] | None] = [None] * len(checkpoints)
+    remaining_indices = list(range(len(checkpoints)))
+
     weatherapi_key = getattr(settings, "WEATHERAPI_KEY", "").strip()
     if weatherapi_key:
-        results: list[dict[str, Any] | None] = [None] * len(checkpoints)
-        fallback_indices: list[int] = []
-        for index, checkpoint in enumerate(checkpoints):
+        next_remaining: list[int] = []
+        for index in remaining_indices:
+            checkpoint = checkpoints[index]
             try:
                 payload = _fetch_weatherapi_forecast(checkpoint, weatherapi_key)
-                results[index] = _weather_for_checkpoint_weatherapi(checkpoint, payload)
-            except WeatherProviderError as error:
-                if _should_fallback_to_open_meteo(error.code):
-                    fallback_indices.append(index)
+                item = _weather_for_checkpoint_weatherapi(checkpoint, payload)
+                if item["weather_status"] == "available":
+                    results[index] = item
                 else:
-                    results[index] = {
-                        **_unavailable_checkpoint(checkpoint, error.code),
-                        "weather_source": WEATHERAPI_SOURCE,
-                    }
-
-        if fallback_indices:
-            fallback_checkpoints = [checkpoints[i] for i in fallback_indices]
-            try:
-                forecasts = _fetch_forecasts(fallback_checkpoints)
-                for index, checkpoint, forecast in zip(
-                    fallback_indices, fallback_checkpoints, forecasts
-                ):
-                    results[index] = _weather_for_checkpoint(checkpoint, forecast)
+                    results[index] = item
+                    next_remaining.append(index)
             except WeatherProviderError as error:
-                for index, checkpoint in zip(fallback_indices, fallback_checkpoints):
+                results[index] = {
+                    **_unavailable_checkpoint(checkpoint, error.code),
+                    "weather_source": WEATHERAPI_SOURCE,
+                }
+                if _should_fallback_to_open_meteo(error.code) or error.code == "forecast_unavailable":
+                    next_remaining.append(index)
+        remaining_indices = next_remaining
+
+    openweather_key = getattr(settings, "OPENWEATHER_API_KEY", "").strip()
+    if remaining_indices and openweather_key:
+        next_remaining = []
+        for index in remaining_indices:
+            checkpoint = checkpoints[index]
+            try:
+                payload = _fetch_openweather_forecast(checkpoint, openweather_key)
+                item = _weather_for_checkpoint_openweather(checkpoint, payload)
+                if item["weather_status"] == "available":
+                    results[index] = item
+                else:
+                    next_remaining.append(index)
+            except WeatherProviderError:
+                next_remaining.append(index)
+        remaining_indices = next_remaining
+
+    if remaining_indices:
+        fallback_checkpoints = [checkpoints[i] for i in remaining_indices]
+        try:
+            forecasts = _fetch_forecasts(fallback_checkpoints)
+            for index, checkpoint, forecast in zip(
+                remaining_indices, fallback_checkpoints, forecasts
+            ):
+                item = _weather_for_checkpoint(checkpoint, forecast)
+                if item["weather_status"] == "available" or results[index] is None:
+                    results[index] = item
+        except WeatherProviderError as error:
+            for index, checkpoint in zip(remaining_indices, fallback_checkpoints):
+                if results[index] is None:
                     results[index] = _unavailable_checkpoint(checkpoint, error.code)
 
-        return [item for item in results if item is not None]
-
-    try:
-        forecasts = _fetch_forecasts(checkpoints)
-    except WeatherProviderError as error:
-        return [
-            _unavailable_checkpoint(checkpoint, error.code)
-            for checkpoint in checkpoints
-        ]
-
-    return [
-        _weather_for_checkpoint(checkpoint, forecast)
-        for checkpoint, forecast in zip(checkpoints, forecasts)
-    ]
+    return [item for item in results if item is not None]
